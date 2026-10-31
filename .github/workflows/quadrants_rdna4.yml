@@ -10,7 +10,7 @@ on:
         default: ZJLi2013/quadrants
         required: true
       ref:
-        description: branch or commit to test
+        description: branch or full 40-character commit SHA to test
         required: true
       keys:
         description: run_tests.py -k expression
@@ -31,6 +31,9 @@ jobs:
       KEYS: ${{ inputs.keys }}
       FILES: ${{ inputs.files }}
     steps:
+      - name: Drop logs left by earlier runs
+        run: rm -f test.log test.log.exit build.log
+
       - uses: actions/checkout@v4
         with:
           repository: ${{ inputs.repo }}
