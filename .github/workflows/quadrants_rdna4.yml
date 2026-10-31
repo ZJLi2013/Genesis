@@ -1,0 +1,86 @@
+# Manual quadrants build + test on the R9700 (gfx1201) self-hosted runner.
+# Dispatch-only: runs code from a ref the repo owner names, inside a --rm container.
+name: quadrants on RDNA4 (R9700)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: quadrants repository
+        default: ZJLi2013/quadrants
+        required: true
+      ref:
+        description: branch or commit to test
+        required: true
+      keys:
+        description: run_tests.py -k expression
+        default: subgroup
+        required: true
+      files:
+        description: run_tests.py test names
+        default: simt
+        required: true
+
+jobs:
+  test:
+    runs-on: [self-hosted, amd, rdna4]
+    timeout-minutes: 120
+    env:
+      IMAGE: genesis-amd:latest
+      HIP_VISIBLE_DEVICES: "0"
+      KEYS: ${{ inputs.keys }}
+      FILES: ${{ inputs.files }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          fetch-depth: 0
+          path: quadrants
+
+      - name: Build and test
+        run: |
+          set +e
+          docker run --rm \
+            --device=/dev/kfd --device=/dev/dri \
+            --group-add video --group-add render \
+            --security-opt seccomp=unconfined --ipc=host \
+            -e HIP_VISIBLE_DEVICES -e KEYS -e FILES \
+            -v "${{ github.workspace }}":/w -w /w/quadrants \
+            "$IMAGE" bash -c '
+              set -euo pipefail
+              git config --global --add safe.directory "*"
+              echo "HEAD=$(git rev-parse HEAD)"
+              rocminfo | grep -oE "gfx[0-9a-f]+" | sort -u | tr "\n" " "; echo
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq && apt-get install -y -qq liblz4-dev libssl-dev libzstd-dev glslang-tools >/dev/null
+              python -m pip install -q -U pip
+              python -m pip install -q --group dev
+              LLVM_DIR=$(python download_llvm.py | tail -n 1)
+              chmod +x "$LLVM_DIR"/bin/*
+              export LLVM_DIR PATH=$LLVM_DIR/bin:$PATH
+              clang --version | head -1
+              CC=clang CXX=clang++ CMAKE_ARGS="-DQD_WITH_AMDGPU:BOOL=ON -DQD_WITH_CUDA:BOOL=OFF" \
+                python -m pip install --no-build-isolation -e . -v > /w/build.log 2>&1 \
+                || { tail -60 /w/build.log; exit 1; }
+              python -m pip install -q --group test
+              python -c "import quadrants as qd; qd.init(arch=qd.amdgpu)" && echo QD_OK
+              python tests/run_tests.py -t 4 -r 1 -v --arch amdgpu -k "$KEYS" $FILES 2>&1 | tail -60
+            ' 2>&1 | tee test.log
+          code=${PIPESTATUS[0]}
+          echo "$code" > test.log.exit
+          exit "$code"
+
+      - name: Return workspace ownership to the runner user
+        if: always()
+        run: docker run --rm -v "${{ github.workspace }}":/w "$IMAGE" chown -R "$(id -u):$(id -g)" /w
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-log
+          path: |
+            test.log
+            test.log.exit
+            build.log
