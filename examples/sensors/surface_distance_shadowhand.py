@@ -31,9 +31,9 @@ BOX_QUAT = (1, 0, 0, 0)
 
 def main():
     parser = argparse.ArgumentParser(description="Interactive SurfaceDistanceProbe with Shadow Hand")
-    parser.add_argument("--vis", "-v", action="store_true", default=False, help="Show visualization GUI")
-    parser.add_argument("--gpu", action="store_true", default=False, help="Run on GPU instead of CPU")
-    parser.add_argument("--seconds", "-t", type=float, default=3.0, help="Seconds to simulate (headless mode)")
+    parser.add_argument("-v", "--vis", action="store_true", help="Show visualization GUI")
+    parser.add_argument("-g", "--gpu", action="store_true", help="Run on GPU instead of CPU")
+    parser.add_argument("-t", "--seconds", type=float, default=3.0, help="Seconds to simulate (headless mode)")
     args = parser.parse_args()
 
     gs.init(
@@ -43,12 +43,12 @@ def main():
     )
 
     scene = gs.Scene(
+        sim_options=gs.options.SimOptions(
+            gravity=(0.0, 0.0, 0.0),
+        ),
         viewer_options=gs.options.ViewerOptions(
             camera_pos=(-1.2, 0.6, 1.0),
             camera_lookat=(0.0, 0.0, 0.5),
-        ),
-        rigid_options=gs.options.RigidOptions(
-            gravity=(0.0, 0.0, 0.0),
         ),
         show_viewer=args.vis,
     )
@@ -73,6 +73,7 @@ def main():
         surface=gs.surfaces.Default(
             color=(0.95, 0.75, 0.2, 1.0),
         ),
+        name="duck",
     )
     box = scene.add_entity(
         material=gs.materials.Rigid(),
@@ -83,6 +84,7 @@ def main():
         surface=gs.surfaces.Default(
             color=(0.3, 0.7, 0.4, 1.0),
         ),
+        name="box",
     )
 
     sensors = []
@@ -94,13 +96,11 @@ def main():
         "little_finger_distal",
         "thumb_distal",
     ):
-        sensor = scene.add_sensor(
+        sensor = robot.links[robot.get_link(link_name).idx_local].add_sensor(
             gs.sensors.SurfaceDistanceProbe(
-                entity_idx=robot.idx,
-                link_idx_local=robot.get_link(link_name).idx_local,
                 probe_local_pos=((0.0, 0.0, 0.0),),
                 probe_radius=MAX_RANGE,
-                track_link_idx=(duck.base_link_idx, box.base_link_idx),
+                track_link_idx=gs.indices.Entity.named("duck", "box"),
                 draw_debug=args.vis,
             )
         )
@@ -149,7 +149,7 @@ def main():
     print("\n=== SurfaceDistanceProbe with Shadow Hand ===")
     print("Surface distance probes on hand palm and fingertips, tracking duck and box links")
     if args.vis:
-        print("Keyboard: [↑/↓/←/→] move hand XY, [n/m] up/down, [\\] reset, [ESC] quit")
+        print("Keyboard: [Up/Down/Left/Right] move hand XY, [n/m] up/down, [\\] reset, [ESC] quit")
     else:
         print(f"Running headless for {args.seconds}s ...")
     print()
@@ -169,7 +169,7 @@ def main():
 
             if "PYTEST_VERSION" in os.environ:
                 break
-            if not args.vis and scene.t > args.seconds:
+            if not args.vis and scene.get_time() > args.seconds:
                 break
     except KeyboardInterrupt:
         gs.logger.info("Simulation interrupted.")

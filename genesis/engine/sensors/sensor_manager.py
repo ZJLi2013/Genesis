@@ -1,6 +1,8 @@
 import importlib
+import inspect
 import pkgutil
 import sys
+import traceback
 from typing import TYPE_CHECKING, ForwardRef, get_args, get_origin
 
 import torch
@@ -8,15 +10,20 @@ import torch
 import genesis as gs
 from genesis.options.sensors import types as _sensor_types_namespace
 from genesis.options.sensors.options import SensorOptions
+from genesis.utils.data import namespace
+from genesis.utils.misc import BatchedMixin, BuildableMixin
 from genesis.utils.ring_buffer import TensorRingBuffer
+from genesis.utils.warnings import warn_once
 
-from .base_sensor import Sensor, SharedSensorContext, SharedSensorMetadata
+from .base_sensor import Sensor, SharedSensorContext, SharedSensorMetadata, sensor_init_args
 
 if TYPE_CHECKING:
-    from genesis.vis.rasterizer_context import RasterizerContext
+    from genesis.engine.entities import Entity
+    from genesis.engine.entities.rigid_entity.rigid_link import KinematicLink
+    from genesis.engine.simulator import Simulator
 
 
-class SensorManager:
+class SensorManager(BuildableMixin, BatchedMixin):
     # Maps sensor options class -> sensor class for runtime dispatch.
     SENSOR_TYPES_MAP: dict[type[SensorOptions], type["Sensor"]] = {}
 
@@ -53,28 +60,36 @@ class SensorManager:
         # history reads.
         self._hist_idx_by_class: dict[type["Sensor"], torch.Tensor] = {}
         self._cache_slices_by_type: dict[type["Sensor"], slice] = {}
-        # (sensor class, entity_idx) -> slice within the class cache. entity_idx == -1 means static sensors.
+        # (sensor class, entity index) -> slice within the class cache. Index -1 means static sensors.
         self._entity_slice_in_class: dict[type["Sensor"], dict[int, slice]] = {}
         self._max_history_by_class: dict[type["Sensor"], int] = {}
 
-    def create_sensor(self, sensor_options: "SensorOptions") -> "Sensor":
-        sensor_options.validate_scene(self._sim.scene)
+    def create_sensor(self, sensor_options: "SensorOptions", anchor: "Entity | KinematicLink | None") -> "Sensor":
+        # The sensor completes its options as it is constructed, so it takes a copy, leaving the options of the user
+        # free to attach the same sensor to another entity. The copy is shallow: the sensor assigns whole fields, and
+        # options of plugins may hold native objects that cannot be copied (the assets of a renderer).
+        sensor_options = sensor_options.model_copy()
         sensor_cls = SensorManager._resolve_sensor_cls(type(sensor_options))
         self._sensors_by_type.setdefault(sensor_cls, [])
-        if sensor_cls not in self._sensors_metadata:
-            self._sensors_metadata[sensor_cls] = sensor_cls._metadata_cls()
-        # Create the shared context before the sensor, so the instance exists to hand to it. ``NoneType`` marks
-        # "no context"; the sensor then receives ``None``.
+        shared_metadata = self._sensors_metadata.setdefault(sensor_cls, sensor_cls._metadata_cls())
         context_cls = sensor_cls._shared_context_cls
         if context_cls is not type(None) and context_cls not in self._shared_contexts:
             self._shared_contexts[context_cls] = context_cls(self._sim)
-        sensor = sensor_cls(
-            sensor_options,
-            len(self._sensors_by_type[sensor_cls]),
-            self._shared_contexts.get(context_cls),
-            self._sensors_metadata[sensor_cls],
-            self,
-        )
+        shared_context = self._shared_contexts.get(context_cls)
+        with sensor_init_args(self, anchor, shared_metadata, shared_context):
+            # A constructor taking more than the options follows the previous interface, which the camera of Nyx uses
+            parameters = inspect.signature(sensor_cls).parameters.values()
+            if sum(param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD for param in parameters) > 1:
+                msg = (
+                    f"The constructor of '{sensor_cls.__name__}' follows a deprecated interface. Define "
+                    "'__init__(self, options)' calling 'super().__init__(options)'. The camera holds '_manager', "
+                    "'_shared_metadata', '_shared_context', 'entity' and 'link'."
+                )
+                warn_once(self, msg)
+                sensor_idx = len(self._sensors_by_type[sensor_cls])
+                sensor = sensor_cls(sensor_options, sensor_idx, shared_context, shared_metadata, self)
+            else:
+                sensor = sensor_cls(sensor_options)
         self._sensors_by_type[sensor_cls].append(sensor)
         return sensor
 
@@ -108,7 +123,10 @@ class SensorManager:
                 f"e.g. `class {options_cls.__name__}(SensorOptions['MySensor']): ...`"
             )
 
-        # Try to discover the sensor module from sibling modules of the options package.
+        # Try to discover the sensor module from sibling modules of the options package. A sibling module lacking an
+        # optional dependency is skipped, and reported if no other sibling registers the sensor class. Any other import
+        # error is logged with its traceback and skipped as well, so that a broken external plugin never crashes Genesis.
+        skipped_modules_error = []
         options_module = options_cls.__module__
         if "." in options_module:
             pkg_name = options_module.rsplit(".", 1)[0]
@@ -120,7 +138,13 @@ class SensorManager:
                         if modname not in sys.modules:
                             try:
                                 importlib.import_module(modname)
+                            except ModuleNotFoundError as e:
+                                skipped_modules_error.append(f"{modname}: {e}")
+                                continue
                             except Exception:
+                                gs.logger.warning(
+                                    f"Failed to import sensor module '{modname}':\n{traceback.format_exc()}"
+                                )
                                 continue
                         if options_cls in SensorManager.SENSOR_TYPES_MAP:
                             return SensorManager.SENSOR_TYPES_MAP[options_cls]
@@ -128,14 +152,19 @@ class SensorManager:
         gs.raise_exception(
             f"No sensor class registered for {options_cls.__name__}. Ensure the sensor module is in the same "
             "package as the options module, or import the sensor class manually before calling add_sensor()."
+            + "".join(f"\nSkipped for a missing dependency: {error}" for error in skipped_modules_error)
         )
 
-    def build(self):
-        # Sort each class by entity_idx so sensors attached to the same entity occupy a contiguous slice of the class
-        # cache. Static sensors have entity_idx=-1 and group together. Python's sort is stable, so registration order is
+    @gs.assert_unbuilt
+    def build(self, n_envs: int) -> None:
+        super().build(n_envs)
+        self._sim.step_timer.add_phases(*(f"sensors/{sensor_cls.__name__}" for sensor_cls in self._sensors_by_type))
+
+        # Sort each class by entity index so sensors attached to the same entity occupy a contiguous slice of the class
+        # cache. Static sensors take index -1 and group together. Python's sort is stable, so registration order is
         # preserved within each entity bucket.
         for sensors in self._sensors_by_type.values():
-            sensors.sort(key=lambda s: s._options.entity_idx)
+            sensors.sort(key=lambda s: s.entity_idx)
             for new_idx, sensor in enumerate(sensors):
                 sensor._idx = new_idx
 
@@ -147,7 +176,7 @@ class SensorManager:
         max_history_per_dtype: dict[torch.dtype, int] = {}
         intermediate_dtype_by_class: dict[type["Sensor"], torch.dtype] = {}
         return_dtype_by_class: dict[type["Sensor"], torch.dtype] = {}
-        # Per-class delay-depth (max sensor `_delay_ts + 1`) drives the return-space ring sizing for delay sampling.
+        # Deepest return-space slot delay sampling can reach, plus one.
         delay_depth_by_class: dict[type["Sensor"], int] = {}
         for sensor_cls, sensors in self._sensors_by_type.items():
             intermediate_dtype = sensor_cls._get_intermediate_dtype()
@@ -162,16 +191,18 @@ class SensorManager:
             cls_max_history = 0
             cls_delay_depth = 1
             for sensor in sensors:
-                sensor._cache_idx = cache_size_per_dtype[intermediate_dtype]
+                sensor._cache_offset = cls_offset
                 cache_size_per_dtype[intermediate_dtype] += sensor._cache_size
-                cls_delay_depth = max(cls_delay_depth, sensor._delay_ts + 1)
+                # A delay reserves one slot past `_delay_ts` for the jitter shift, which `set_jitter` can raise at any
+                # time; without that slot, `at()` wraps modulo the depth and returns the newest frame as the oldest.
+                cls_delay_depth = max(cls_delay_depth, sensor._delay_ts + (2 if sensor._options.delay > 0.0 else 1))
                 hist = sensor._options.history_length
                 if hist > 0:
                     max_history_per_dtype[intermediate_dtype] = max(
                         max_history_per_dtype.get(intermediate_dtype, 0), hist
                     )
                     cls_max_history = max(cls_max_history, hist)
-                eid = sensor._options.entity_idx
+                eid = sensor.entity_idx
                 if eid in entity_offsets:
                     entity_offsets[eid][1] = cls_offset + sensor._cache_size
                 else:
@@ -202,11 +233,11 @@ class SensorManager:
             dtype_uses_rings[dtype] = dtype_uses_rings.get(dtype, False) or sensor_cls.uses_ring_pipeline
 
         for dtype, total_cols in cache_size_per_dtype.items():
-            cache_shape = (self._sim._B, total_cols)
+            cache_shape = (self.n_envs_, total_cols)
             # Ground truth cache is stored transposed (cols, B) so that per-class row slices are C-contiguous, which is
             # required for kernel writes. The cache and ring buffer stay (B, cols) since they only receive data via
             # .copy_() / torch.lerp which handle non-contiguous targets.
-            gt_cache_shape = (total_cols, self._sim._B)
+            gt_cache_shape = (total_cols, self.n_envs_)
             self._ground_truth_intermediate_cache[dtype] = torch.zeros(gt_cache_shape, dtype=dtype, device=gs.device)
             self._intermediate_cache[dtype] = torch.zeros(cache_shape, dtype=dtype, device=gs.device)
             if dtype_uses_rings[dtype]:
@@ -236,7 +267,7 @@ class SensorManager:
             needs_ring = cls_delay_depth > 1 or cls_max_history > 0 or pp_overridden
             if needs_ring:
                 ring_n = max(cls_delay_depth, cls_max_history, 2 if pp_overridden else 1)
-                ring_shape = (self._sim._B, cls_size)
+                ring_shape = (self.n_envs_, cls_size)
                 self._ground_truth_return_timeline_ring[sensor_cls] = TensorRingBuffer(
                     ring_n, ring_shape, dtype=return_dtype
                 )
@@ -244,10 +275,10 @@ class SensorManager:
                     ring_n, ring_shape, dtype=return_dtype, idx=self._ground_truth_return_timeline_ring[sensor_cls]._idx
                 )
                 self._return_cache[sensor_cls] = torch.zeros(
-                    (self._sim._B, cls_size), dtype=return_dtype, device=gs.device
+                    (self.n_envs_, cls_size), dtype=return_dtype, device=gs.device
                 )
                 self._ground_truth_return_cache[sensor_cls] = torch.zeros(
-                    (self._sim._B, cls_size), dtype=return_dtype, device=gs.device
+                    (self.n_envs_, cls_size), dtype=return_dtype, device=gs.device
                 )
             else:
                 self._return_cache[sensor_cls] = self._intermediate_cache[intermediate_dtype][:, cls_slice]
@@ -260,9 +291,10 @@ class SensorManager:
         for sensor_cls, sensors in self._sensors_by_type.items():
             for sensor in sensors:
                 sensor.build()
-                sensor._is_built = True
+        self._is_built = True
 
     def destroy(self):
+        self._is_built = False
         for context in self._shared_contexts.values():
             context.destroy()
         self._shared_contexts.clear()
@@ -270,13 +302,16 @@ class SensorManager:
             if sensors_metadata is not None:
                 sensors_metadata.destroy()
         self._sensors_metadata.clear()
+        for sensors in self._sensors_by_type.values():
+            for sensor in sensors:
+                sensor.destroy()
         self._sensors_by_type.clear()
 
     def reset(self, envs_idx=None):
         if not self._sensors_by_type:
             return
 
-        envs_idx = self._sim._scene._sanitize_envs_idx(envs_idx)
+        envs_idx = self._sim.sanitize_envs_idx(envs_idx)
 
         for dtype in self._ground_truth_intermediate_cache.keys():
             self._ground_truth_intermediate_cache[dtype][:, envs_idx] = 0.0
@@ -323,7 +358,9 @@ class SensorManager:
         for context in self._shared_contexts.values():
             context.update()
 
+        step_timer = self._sim.step_timer
         for sensor_cls, sensors in self._sensors_by_type.items():
+            step_timer.start_phase(f"sensors/{sensor_cls.__name__}")
             dtype = sensor_cls._get_intermediate_dtype()
             cache_slice = self._cache_slices_by_type[sensor_cls]
             ground_truth_slice = self._ground_truth_intermediate_cache[dtype][cache_slice]
@@ -375,15 +412,16 @@ class SensorManager:
             # for any return space (bool, uint8, quantized float, ...).
             sensor_cls._apply_delay(metadata, measured_return_ring, self._return_cache[sensor_cls])
 
-    def draw_debug(self, context: "RasterizerContext"):
-        for sensor in self.sensors:
-            if sensor._options.draw_debug:
-                sensor._draw_debug(context)
+        # The readings sample the sensors as they stand (see 'Shape.invalidated_by')
+        for sensors in self._sensors_by_type.values():
+            for sensor in sensors:
+                sensor.changelog.commit()
+
+        step_timer.stop_phase()
 
     def get_cloned_from_cache(self, sensor: "Sensor", is_ground_truth: bool = False) -> torch.Tensor:
         sensor_cls = type(sensor)
-        cls_slice = self._cache_slices_by_type[sensor_cls]
-        rel_start = sensor._cache_idx - cls_slice.start
+        rel_start = sensor._cache_offset
         history_length = sensor._options.history_length
 
         if history_length > 0:
@@ -427,7 +465,7 @@ class SensorManager:
         ----------
         entity_idx : int | None
             - None (default): include every sensor in the scene.
-            - k >= 0: include only sensors whose `entity_idx == k`.
+            - k >= 0: include only the sensors attached to the entity of index k.
             - -1: include only static sensors (those not attached to any entity).
         envs_idx : array-like | int | slice | None
             Environment selection. Defaults to all environments.
@@ -443,7 +481,7 @@ class SensorManager:
         """
         # Sanitize envs_idx to a 1D tensor so fancy-indexing the batch axis always allocates a fresh tensor; this is
         # what gives the function its mutation-safe contract.
-        env_index = self._sim._scene._sanitize_envs_idx(envs_idx)
+        env_index = self._sim.sanitize_envs_idx(envs_idx)
 
         result: dict[int, torch.Tensor] = {}
         for sensor_cls, sensors in self._sensors_by_type.items():
@@ -467,22 +505,17 @@ class SensorManager:
                 )
                 tensor = return_cache[env_index, within_cls_slice]
 
-            if self._sim.n_envs == 0:
+            if self.n_envs == 0:
                 tensor = tensor[0]
             options_cls = type(sensors[0]._options)
             type_id = getattr(_sensor_types_namespace, options_cls.__name__)
             result[type_id] = tensor
         return result
 
-    def get_sensors_by_entity(self, entity_idx: int) -> "gs.List[Sensor]":
-        """List of all sensors attached to the given entity (or static sensors for entity_idx == -1)."""
-        target_eid = -1 if entity_idx < 0 else entity_idx
-        return gs.List(
-            sensor
-            for sensor_list in self._sensors_by_type.values()
-            for sensor in sensor_list
-            if sensor._options.entity_idx == target_eid
-        )
+    @property
+    def sim(self) -> "Simulator":
+        """The simulator the sensors of the manager read."""
+        return self._sim
 
     @property
     def sensors(self):

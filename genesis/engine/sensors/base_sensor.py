@@ -1,26 +1,41 @@
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, ClassVar, Generic, NamedTuple, TypeVar, get_args, get_origin
 
 import numpy as np
 import torch
+
 from typing_extensions import TypeVar as TypeVarWithDefault
 
+import quadrants as qd
+
 import genesis as gs
+from genesis.engine.entities.base_entity import Entity
+from genesis.engine.entities.rigid_entity import KinematicEntity, RigidEntity
+from genesis.engine.render_context import RenderContext, ScopedRenderContext, Shape
+from genesis.engine.solvers.rigid.data import LinksState
+from genesis.engine.state_change import ChangeLog, StateChange, TrackableMixin
 from genesis.repr_base import RBC
 from genesis.typing import NumArrayType, NumericType
 from genesis.utils.geom import euler_to_quat
-from genesis.utils.misc import broadcast_tensor, concat_with_tensor, make_tensor_field
+from genesis.utils.misc import (
+    BuildableMixin,
+    broadcast_tensor,
+    concat_with_tensor,
+    make_tensor_field,
+)
 
 if TYPE_CHECKING:
-    from genesis.engine.entities.rigid_entity.rigid_link import RigidLink
+    from genesis.engine.entities.rigid_entity.rigid_link import KinematicLink
     from genesis.engine.solvers import RigidSolver
     from genesis.engine.solvers.kinematic_solver import KinematicSolver
     from genesis.options.sensors.options import SensorOptions
     from genesis.recorders.base_recorder import Recorder, RecorderOptions
     from genesis.utils.ring_buffer import TensorRingBuffer
-    from genesis.vis.rasterizer_context import RasterizerContext
 
     from .sensor_manager import SensorManager
 
@@ -37,6 +52,45 @@ def _to_tuple(*values: NumArrayType, length_per_value: int = 3) -> tuple[Numeric
             value = value.reshape((-1,))
         full_tuple += tuple(value)
     return full_tuple
+
+
+class _SensorInitArgs(NamedTuple):
+    manager: "SensorManager"
+    anchor: "Entity | KinematicLink | None"
+    shared_metadata: "SharedSensorMetadata"
+    shared_context: "SharedSensorContext | None"
+
+
+_SENSOR_INIT_ARGS: ContextVar[_SensorInitArgs | None] = ContextVar("sensor_init_args", default=None)
+
+
+@contextmanager
+def sensor_init_args(
+    manager: "SensorManager",
+    anchor: "Entity | KinematicLink | None",
+    shared_metadata: "SharedSensorMetadata",
+    shared_context: "SharedSensorContext | None",
+) -> Iterator[None]:
+    """Provide the constructor of the sensor created within the block with the arguments its manager owns.
+
+    The constructor of a sensor takes its options alone, and the base constructor reads the rest from the block.
+
+    Parameters
+    ----------
+    manager : SensorManager
+        The manager the sensor belongs to.
+    anchor : Entity | KinematicLink | None
+        The entity the sensor is attached to, or the link of an entity, None for a static sensor.
+    shared_metadata : SharedSensorMetadata
+        The metadata the sensors of the class of the sensor share.
+    shared_context : SharedSensorContext | None
+        The context the sensors of the class of the sensor share with other classes, None for a class declaring none.
+    """
+    token = _SENSOR_INIT_ARGS.set(_SensorInitArgs(manager, anchor, shared_metadata, shared_context))
+    try:
+        yield
+    finally:
+        _SENSOR_INIT_ARGS.reset(token)
 
 
 # Note: dataclass is used as opposed to pydantic.BaseModel since torch.Tensors are not supported by default
@@ -156,7 +210,9 @@ DataT = TypeVarWithDefault("DataT", default=tuple, covariant=True)
 SharedSensorContextT = TypeVar("SharedSensorContextT")
 
 
-class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT, DataT]):
+class Sensor(
+    TrackableMixin, BuildableMixin, RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT, DataT]
+):
     """
     Base class for all types of sensors.
 
@@ -167,17 +223,25 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
         class MySensor(Sensor[MyOptions, MyContext, MyMetadata, MyData]):
             ...  # 2nd param is the shared context (use ``None`` if none); DataT defaults to tuple
 
+    The constructor of a sensor takes its options alone. From the base constructor on, the sensor reaches its manager
+    (`_manager`), the metadata its class shares (`_shared_metadata`), the context it shares with other classes
+    (`_shared_context`, None for a class declaring none) and the entity it is attached to (`entity`, None for a static
+    sensor), which the manager provides (see 'sensor_init_args').
+
     Note
     -----
     The Sensor system is designed to be performant. All sensors of the same type are updated at once and stored
     in a cache in SensorManager. Cache size is inferred from the return format and cache length of each sensor.
     `read()` and `read_ground_truth()`, the public-facing methods of every Sensor, automatically handles indexing into
     the shared cache to return the correct data.
+
+    A sensor class overriding `build` calls `super().build()` before reading its own guarded accessors, since the build
+    of the base class marks the sensor built.
     """
 
     _options_cls: ClassVar[type]
     _metadata_cls: ClassVar[type]
-    _return_data_class: ClassVar[type] = tuple
+    _return_data_cls: ClassVar[type] = tuple
     # Cross-type shared context class declared as the second ``Sensor[...]`` parameter; ``NoneType`` (declared as
     # ``None``) means this sensor type consumes no shared context.
     _shared_context_cls: ClassVar[type] = type(None)
@@ -186,6 +250,8 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
     # Subclasses whose `_update_shared_cache` bypasses the rings (e.g. cameras handling rendering lazily) explicitly set
     # this to ``False``.
     uses_ring_pipeline: ClassVar[bool] = True
+    # The kinds of entity the sensor attaches to, None standing for no entity, which makes the sensor static
+    _anchor_entity_cls: ClassVar[frozenset[type[Entity] | None]] = frozenset({None, Entity})
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -200,7 +266,7 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
                 if len(args) >= 3 and not isinstance(args[2], TypeVar):
                     cls._metadata_cls = args[2]
                 if len(args) >= 4 and not isinstance(args[3], TypeVar):
-                    cls._return_data_class = args[3]
+                    cls._return_data_cls = args[3]
                 break
         # Strict contract: overriding `_post_process` requires overriding `_get_intermediate_format` and/or
         # `_get_intermediate_dtype`. The intermediate buffer must be a distinct buffer regardless of whether its
@@ -224,25 +290,34 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
 
             SensorManager.SENSOR_TYPES_MAP[cls._options_cls] = cls
 
-    def __init__(
-        self,
-        options: "SensorOptions",
-        idx: int,
-        shared_context: SharedSensorContextT,
-        shared_metadata: SharedSensorMetadataT,
-        manager: "SensorManager",
-    ):
+    def __init__(self, options: "SensorOptions"):
+        init_args = _SENSOR_INIT_ARGS.get()
+        if init_args is None:
+            gs.raise_exception(f"'{type(self).__name__}' is created by 'add_sensor' of a scene, an entity or a link.")
         self._options: "SensorOptions" = options
-        self._idx: int = idx
-        # The per-type metadata and cross-type context a sensor needs are passed in explicitly so sensors never
-        # introspect the manager's registries. The manager itself comes last as it is only a backdoor for debug / fast
-        # prototyping (and so it can be dropped from the signature later).
-        self._manager: "SensorManager" = manager
-        # The cross-type shared context instance, or ``None`` when this sensor type declares no context. Reachable from
-        # instance methods (build / debug); the per-step classmethod hooks receive it as the ``shared_context`` argument.
-        self._shared_context: SharedSensorContextT = shared_context
-        self._shared_metadata: SharedSensorMetadataT = shared_metadata
-        self._is_built = False
+        self._manager: "SensorManager" = init_args.manager
+        self._shared_metadata: SharedSensorMetadataT = init_args.shared_metadata
+        # None when the class of the sensor declares no shared context
+        self._shared_context: SharedSensorContextT = init_args.shared_context
+        anchor = init_args.anchor
+        entity = anchor if anchor is None or isinstance(anchor, Entity) else anchor.entity
+        if not any(entity is None if cls is None else isinstance(entity, cls) for cls in self._anchor_entity_cls):
+            if entity is None:
+                gs.raise_exception(
+                    f"{type(self).__name__} is attached to an entity. Add it with 'entity.add_sensor(...)'."
+                )
+            entity_cls_names = " or ".join(sorted(cls.__name__ for cls in self._anchor_entity_cls if cls is not None))
+            gs.raise_exception(
+                f"{type(self).__name__} attaches to a {entity_cls_names}, and entity '{entity.name}' is a "
+                f"{type(entity).__name__}."
+            )
+        # The index of the entity the sensor is attached to, -1 for a static sensor. The entity itself is looked up as
+        # it is used, so that the sensor does not keep it alive (see 'entity').
+        self._entity_idx: int = -1 if entity is None else entity.idx
+        # The rank of the sensor among the sensors of its class, which the manager sets as it builds
+        self._idx: int = -1
+        # The part of the render context the sensor draws, its markers when 'draw_debug' asks for them, set as it builds
+        self.render_context: ScopedRenderContext | None = None
 
         # Classes that opt out of the ring pipeline (e.g. cameras handling rendering lazily on read) cannot honor delay
         # / jitter / history because those features depend on the per-class return-space ring. Reject the inputs at
@@ -258,8 +333,13 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
                     f"history_length={options.history_length}."
                 )
 
-        self._dt = self._manager._sim.dt
+        self._dt = self._manager.sim.dt
         self._delay_ts = round(self._options.delay / self._dt)
+        if not np.isclose(self._options.delay / self._dt, self._delay_ts, atol=gs.EPS):
+            gs.logger.warning(
+                f"{type(self).__name__}: Read delay should be a multiple of the simulation time step. Got "
+                f"{self._options.delay} and {self._dt}. Actual read delay will be {self._delay_ts * self._dt}."
+            )
 
         self._cache_slices: list[slice] = []
         return_format = self._get_return_format()
@@ -286,10 +366,12 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
         else:
             self._return_shapes = intrinsic_shapes
 
-        self._cache_idx: int = -1  # initialized by SensorManager during build
+        # Element offset within the per-class cache; initialized by SensorManager during build
+        self._cache_offset: int = -1
 
     # =============================== methods to implement ===============================
 
+    @gs.assert_unbuilt
     def build(self):
         """
         Build the sensor.
@@ -297,13 +379,21 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
         This method is called by SensorManager during the scene build phase. This is where any shared metadata should be
         initialized.
         """
+        # Set first, since the builds of the derived sensors call their own guarded accessors
+        self._is_built = True
+        # The setters of the sensor change its model, which the readings of the latest step no longer follow
+        self.changelog = ChangeLog(self._manager.n_envs_)
         self._shared_metadata.delays_ts = concat_with_tensor(
-            self._shared_metadata.delays_ts, self._delay_ts, expand=(self._manager._sim._B, 1), dim=1
+            self._shared_metadata.delays_ts, self._delay_ts, expand=(self._manager.n_envs_, 1), dim=1
         )
         self._shared_metadata.cache_sizes.append(self._cache_size)
         self._shared_metadata.history_lengths.append(self._options.history_length)
         if self._delay_ts > 0:
             self._shared_metadata.has_any_delay = True
+        self.render_context = self._manager.sim.render_context.register(self, is_empty=not self._options.draw_debug)
+
+    def destroy(self) -> None:
+        self._is_built = False
 
     @classmethod
     def reset(cls, shared_metadata: SharedSensorMetadataT, shared_ground_truth_cache: torch.Tensor, envs_idx):
@@ -462,13 +552,32 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
         """
         return tensor
 
-    def _draw_debug(self, context: "RasterizerContext"):
+    def _update_markers(self, markers: tuple[Shape, ...], envs_idx: torch.Tensor | None) -> tuple[Shape, ...]:
+        """Return the markers showing the readings of the sensor, written in the environments `envs_idx`.
+
+        `markers` are those the latest call returned, none at the first call. The sensor makes markers as it needs them,
+        with arrays over every environment and their style set, writes the readings of the environments `envs_idx` into
+        their arrays in place, adds or removes markers as needed, and returns them all (see
+        'ScopedRenderContext.update_markers'). `envs_idx` is None for a scene without parallel environments, which
+        indexes the single row of the arrays.
+
+        Each marker states the changes its content follows (see 'Shape.invalidated_by'), and is hidden while one of
+        them occurred since the latest measurement (see 'SensorScopedRenderContext.update_markers'). Each marker is made
+        with the flags of its items drawn.
         """
-        Draw debug shapes for the sensor in the scene.
-        """
-        raise NotImplementedError(f"{type(self).__name__} has not implemented `draw_debug()`.")
+        raise NotImplementedError(f"{type(self).__name__} draws no marker.")
 
     # =============================== public shared methods ===============================
+
+    @property
+    def entity_idx(self) -> int:
+        """The index of the entity the sensor is attached to among the entities of the scene, -1 for a static sensor."""
+        return self._entity_idx
+
+    @property
+    def entity(self) -> "Entity | None":
+        """The entity the sensor is attached to, None for a static sensor."""
+        return None if self._entity_idx < 0 else self._manager.sim.entities[self._entity_idx]
 
     @gs.assert_built
     def read(self, envs_idx=None) -> DataT:
@@ -493,18 +602,14 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
         Automatically read and process sensor data. See RecorderOptions for more details.
 
         Data from `sensor.read()` is used. If the sensor data needs to be preprocessed before passing to the recorder,
-        consider using `scene.start_recording()` instead with a custom data function.
+        consider using `scene.add_recorder()` instead with a custom data function.
 
         Parameters
         ----------
         rec_options : RecorderOptions
             The options for the recording.
         """
-        return self._manager._sim._scene._recorder_manager.add_recorder(self.read, rec_options)
-
-    @property
-    def is_built(self) -> bool:
-        return self._is_built
+        return self._manager.sim.scene.add_recorder(self.read, rec_options)
 
     # =============================== private shared methods ===============================
 
@@ -522,28 +627,51 @@ class Sensor(RBC, Generic[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
         for i, shape in enumerate(self._return_shapes):
             sl = self._read_flat_slices[i]
             field_data = tensor_chunk[..., sl].reshape((len(envs_idx), *shape))
-            if self._manager._sim.n_envs == 0:
+            if self._manager.n_envs == 0:
                 field_data = field_data[0]
             return_values.append(field_data)
 
         if len(return_values) == 1:
             return return_values[0]
-        return self._return_data_class(*return_values)
+        return self._return_data_cls(*return_values)
 
     def _sanitize_envs_idx(self, envs_idx) -> torch.Tensor:
-        return self._manager._sim._scene._sanitize_envs_idx(envs_idx)
+        return self._manager.sim.sanitize_envs_idx(envs_idx)
 
-    def _set_metadata_field(self, value, field, field_size, envs_idx=None):
+    def _set_metadata_field(self, value, field, field_start, field_size, envs_idx=None):
         envs_idx = self._sanitize_envs_idx(envs_idx)
         if field.ndim == 2:
-            # flat field structure
-            idx = self._idx * field_size
-            index_slice = slice(idx, idx + field_size)
+            # Flat field structure: per-sensor spans may differ in size (e.g. cache-sized imperfection fields), so the
+            # caller provides this sensor's start rather than a uniform stride.
+            index_slice = slice(field_start, field_start + field_size)
         else:
             # per sensor field structure
-            index_slice = self._idx
+            index_slice = field_start
 
         field[:, index_slice] = broadcast_tensor(value, field.dtype, (len(envs_idx), field_size), ("envs_idx", ""))
+        # The metadata of a sensor are its model, whose changes its markers follow (see 'Shape.invalidated_by')
+        self.changelog.add(StateChange.MODEL, envs_idx=envs_idx)
+
+
+class SensorScopedRenderContext(ScopedRenderContext[Sensor]):
+    """The markers of the readings of a sensor drawing them (see 'Sensor._update_markers')."""
+
+    def __init__(self, sensor: Sensor, context: RenderContext) -> None:
+        super().__init__(sensor, context)
+        # The markers the sensor returned last (see 'Sensor._update_markers')
+        self._markers: tuple[Shape, ...] = ()
+
+    def update_markers(self, envs_idx: torch.Tensor) -> tuple[Shape, ...]:
+        envs_idx = envs_idx if self.owner._manager.n_envs > 0 else None
+        self._markers = self.owner._update_markers(self._markers, envs_idx)
+        # A marker draws what the sensor measured, so a fork without any item is returned while a change it follows
+        # occurred since the latest measurement, which the solvers commit at each substep and the sensor once measured.
+        return tuple(
+            marker.fork(is_active=torch.zeros_like(marker.is_active))
+            if any(trackable.changelog.is_modified(*changes) for trackable, changes in marker.invalidated_by.items())
+            else marker
+            for marker in self._markers
+        )
 
 
 class _SolverLinkGroup(NamedTuple):
@@ -560,7 +688,7 @@ class KinematicSensorMetadataMixin:
     Shared metadata for sensors attached to a KinematicEntity (or any subclass, including RigidEntity).
 
     Sensors are bucketed at build time into per-solver ``_SolverLinkGroup`` entries so the per-step gather is one bulk
-    read per solver. Static sensors (``entity_idx<0``) are not bucketed and keep an identity link pose, leaving the
+    read per solver. Static sensors, attached to no entity, are not bucketed and keep an identity link pose, leaving the
     kernel to apply ``pos_offset`` / ``euler_offset`` in world frame.
     """
 
@@ -585,31 +713,82 @@ class RigidSensorMetadataMixin:
     offsets_quat: torch.Tensor = make_tensor_field((0, 0, 4))
 
 
-RigidSensorMetadataMixinT = TypeVar("RigidSensorMetadataMixinT", bound=RigidSensorMetadataMixin)
-KinematicSensorMetadataMixinT = TypeVar("KinematicSensorMetadataMixinT", bound=KinematicSensorMetadataMixin)
+@qd.func
+def func_sensor_link_pose(i_l: int, i_b: int, links_state: LinksState):
+    """Return the world position and orientation of the link a sensor is attached to, the identity for a sensor
+    attached to no entity (link -1), which sits in the world frame."""
+    pos = qd.Vector.zero(gs.qd_float, 3)
+    quat = qd.Vector([1.0, 0.0, 0.0, 0.0], dt=gs.qd_float)
+    if i_l >= 0:
+        pos = links_state.pos[i_l, i_b]
+        quat = links_state.quat[i_l, i_b]
+    return pos, quat
 
 
-class _LinkAttachedSensorMixin:
+@qd.func
+def func_sensor_link_motion(i_l: int, i_b: int, links_state: LinksState):
+    """Return the spatial velocity and acceleration of the link a sensor is attached to, as the kinematic tree states
+    them at the center of mass of its root: (cd_vel, cd_ang, cacc_lin, cacc_ang, root_COM).
+
+    A sensor attached to no entity (link -1) is at rest in the world frame, every term being zero.
     """
-    Common boilerplate for sensors attached to a link.
+    cd_vel = qd.Vector.zero(gs.qd_float, 3)
+    cd_ang = qd.Vector.zero(gs.qd_float, 3)
+    cacc_lin = qd.Vector.zero(gs.qd_float, 3)
+    cacc_ang = qd.Vector.zero(gs.qd_float, 3)
+    root_com = qd.Vector.zero(gs.qd_float, 3)
+    if i_l >= 0:
+        cd_vel = links_state.cd_vel[i_l, i_b]
+        cd_ang = links_state.cd_ang[i_l, i_b]
+        cacc_lin = links_state.cacc_lin[i_l, i_b]
+        cacc_ang = links_state.cacc_ang[i_l, i_b]
+        root_com = links_state.root_COM[i_l, i_b]
+    return cd_vel, cd_ang, cacc_lin, cacc_ang, root_com
 
-    Holds the python-side ``_link`` reference, concatenates per-sensor pos/euler offsets into shared metadata at build
-    time, and exposes ``set_{pos,quat}_offset``. Subclasses implement ``_register_link`` to record the link mapping in
-    solver-specific shared-metadata shape (single tensor for ``RigidSensorMixin``, per-solver buckets for
-    ``KinematicSensorMixin``).
+
+class LinkAttachedSensorMixin:
+    """A sensor attached to a link of a kinematic entity, or static."""
+
+    _anchor_entity_cls = frozenset({None, KinematicEntity})
+
+    def __init__(self, options: "SensorOptions"):
+        super().__init__(options)
+        # An entity stands for its base link. The link itself is looked up as it is used, so that the sensor does not
+        # keep it alive (see 'link').
+        link = _SENSOR_INIT_ARGS.get().anchor
+        if isinstance(link, Entity):
+            link = link.base_link
+        self._link_idx: int = -1 if link is None else link.idx
+
+    @property
+    def link_idx(self) -> int:
+        """The index of the link the sensor is attached to among the links of its solver, -1 for a static sensor."""
+        return self._link_idx
+
+    @property
+    def link(self) -> "KinematicLink | None":
+        """The link the sensor is attached to, None for a static sensor."""
+        if self._entity_idx < 0:
+            return None
+        entity = self._manager.sim.entities[self._entity_idx]
+        return entity.links[self._link_idx - entity.link_start]
+
+
+class _LinkPoseSensorMixin(LinkAttachedSensorMixin, BuildableMixin):
+    """
+    Common boilerplate for sensors posed relative to the link they are attached to.
+
+    Registers the link the sensor is attached to, concatenates per-sensor pos/euler offsets into shared metadata at
+    build time, and exposes ``set_{pos,quat}_offset``. Subclasses implement ``_register_link``, which records the link
+    in one tensor (``RigidSensorMixin``) or in per-solver buckets (``KinematicSensorMixin``).
     """
 
-    _link: "RigidLink | None" = None
-
+    @gs.assert_unbuilt
     def build(self):
         super().build()
 
-        batch_size = self._manager._sim._B
-        if self._options.entity_idx >= 0:
-            entity = self._manager._sim.entities[self._options.entity_idx]
-            self._link = entity.links[self._options.link_idx_local]
-            link_idx = self._options.link_idx_local + entity.link_start
-            self._register_link(entity, link_idx)
+        batch_size = self._manager.n_envs_
+        self._register_link()
 
         self._shared_metadata.offsets_pos = concat_with_tensor(
             self._shared_metadata.offsets_pos, self._options.pos_offset, expand=(batch_size, 1, 3), dim=1
@@ -621,31 +800,35 @@ class _LinkAttachedSensorMixin:
             dim=1,
         )
 
-    def _register_link(self, entity, link_idx: int):
+    def _register_link(self):
         raise NotImplementedError
 
     @gs.assert_built
     def set_pos_offset(self, pos_offset, envs_idx=None):
-        self._set_metadata_field(pos_offset, self._shared_metadata.offsets_pos, 3, envs_idx)
+        self._set_metadata_field(pos_offset, self._shared_metadata.offsets_pos, self._idx, 3, envs_idx)
 
     @gs.assert_built
     def set_quat_offset(self, quat_offset, envs_idx=None):
-        self._set_metadata_field(quat_offset, self._shared_metadata.offsets_quat, 4, envs_idx)
+        self._set_metadata_field(quat_offset, self._shared_metadata.offsets_quat, self._idx, 4, envs_idx)
 
 
-class RigidSensorMixin(_LinkAttachedSensorMixin, Generic[RigidSensorMetadataMixinT]):
+class RigidSensorMixin[RigidSensorMetadataMixinT: RigidSensorMetadataMixin](_LinkPoseSensorMixin):
     """Base sensor class for sensors that are attached to a RigidEntity."""
 
+    _anchor_entity_cls = frozenset({None, RigidEntity})
+
+    @gs.assert_unbuilt
     def build(self):
         if self._shared_metadata.solver is None:
-            self._shared_metadata.solver = self._manager._sim.rigid_solver
+            self._shared_metadata.solver = self._manager.sim.rigid_solver
         super().build()
 
-    def _register_link(self, entity, link_idx: int):
-        self._shared_metadata.links_idx = concat_with_tensor(self._shared_metadata.links_idx, link_idx)
+    def _register_link(self):
+        # A static sensor takes link -1, which the kernels read as the world frame at rest (see 'func_sensor_link_pose')
+        self._shared_metadata.links_idx = concat_with_tensor(self._shared_metadata.links_idx, self._link_idx)
 
 
-class KinematicSensorMixin(_LinkAttachedSensorMixin, Generic[KinematicSensorMetadataMixinT]):
+class KinematicSensorMixin[KinematicSensorMetadataMixinT: KinematicSensorMetadataMixin](_LinkPoseSensorMixin):
     """
     Base sensor class for sensors that may attach to entities across solvers (rigid or kinematic).
 
@@ -653,15 +836,19 @@ class KinematicSensorMixin(_LinkAttachedSensorMixin, Generic[KinematicSensorMeta
     solver.
     """
 
-    def _register_link(self, entity, link_idx: int):
+    def _register_link(self):
+        # A static sensor is left out of the groups, keeping an identity link pose
+        if self._entity_idx < 0:
+            return
+        solver = self.link.entity.solver
         sensor_col = self._shared_metadata.n_sensors
         groups = self._shared_metadata.solver_groups
-        existing = next((i for i, g in enumerate(groups) if g.solver is entity.solver), None)
+        existing = next((i for i, g in enumerate(groups) if g.solver is solver), None)
         if existing is None:
             groups.append(
                 _SolverLinkGroup(
-                    solver=entity.solver,
-                    links_idx=concat_with_tensor(torch.empty(0, device=gs.device, dtype=gs.tc_int), link_idx),
+                    solver=solver,
+                    links_idx=concat_with_tensor(torch.empty(0, device=gs.device, dtype=gs.tc_int), self._link_idx),
                     sensor_cols=concat_with_tensor(torch.empty(0, device=gs.device, dtype=gs.tc_int), sensor_col),
                 )
             )
@@ -669,7 +856,7 @@ class KinematicSensorMixin(_LinkAttachedSensorMixin, Generic[KinematicSensorMeta
             group = groups[existing]
             groups[existing] = _SolverLinkGroup(
                 solver=group.solver,
-                links_idx=concat_with_tensor(group.links_idx, link_idx),
+                links_idx=concat_with_tensor(group.links_idx, self._link_idx),
                 sensor_cols=concat_with_tensor(group.sensor_cols, sensor_col),
             )
 
@@ -708,22 +895,26 @@ class SimpleSensor(Sensor[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
 
     @gs.assert_built
     def set_resolution(self, resolution, envs_idx=None):
-        self._set_metadata_field(resolution, self._shared_metadata.resolution, self._cache_size, envs_idx)
+        self._set_metadata_field(
+            resolution, self._shared_metadata.resolution, self._cache_offset, self._cache_size, envs_idx
+        )
         self._shared_metadata.has_any_resolution = bool((self._shared_metadata.resolution > gs.EPS).any().item())
 
     @gs.assert_built
     def set_bias(self, bias, envs_idx=None):
-        self._set_metadata_field(bias, self._shared_metadata.bias, self._cache_size, envs_idx)
+        self._set_metadata_field(bias, self._shared_metadata.bias, self._cache_offset, self._cache_size, envs_idx)
         self._shared_metadata.has_any_bias = bool((self._shared_metadata.bias != 0).any().item())
 
     @gs.assert_built
     def set_random_walk(self, random_walk, envs_idx=None):
-        self._set_metadata_field(random_walk, self._shared_metadata.random_walk, self._cache_size, envs_idx)
+        self._set_metadata_field(
+            random_walk, self._shared_metadata.random_walk, self._cache_offset, self._cache_size, envs_idx
+        )
         self._shared_metadata.has_any_random_walk = bool((self._shared_metadata.random_walk > gs.EPS).any().item())
 
     @gs.assert_built
     def set_noise(self, noise, envs_idx=None):
-        self._set_metadata_field(noise, self._shared_metadata.noise, self._cache_size, envs_idx)
+        self._set_metadata_field(noise, self._shared_metadata.noise, self._cache_offset, self._cache_size, envs_idx)
         self._shared_metadata.has_any_noise = bool((self._shared_metadata.noise > gs.EPS).any().item())
 
     @gs.assert_built
@@ -736,11 +927,19 @@ class SimpleSensor(Sensor[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
                 f"Sensor jitter must not exceed the simulation step dt={self._dt}; got "
                 f"jitter={tuple(jitter_np.ravel())}."
             )
-        self._set_metadata_field(jitter_np / self._dt, self._shared_metadata.jitter_ts, 1, envs_idx)
+        # Same bound as `SensorOptions.model_post_init`, enforced here because only a sensor declaring a delay at build
+        # time gets the ring slot a jittered read reaches (see `cls_delay_depth` in sensor_manager.py).
+        if np.any(jitter_np > self._options.delay):
+            gs.raise_exception(
+                f"Sensor jitter must not exceed the read delay={self._options.delay}; got "
+                f"jitter={tuple(jitter_np.ravel())}."
+            )
+        self._set_metadata_field(jitter_np / self._dt, self._shared_metadata.jitter_ts, self._idx, 1, envs_idx)
         # Recompute the slow-path flag from the freshly-written class metadata. One GPU->CPU sync at setter call time;
         # setters are not hot path. The check covers partial envs_idx writes and other sensors.
         self._shared_metadata.has_any_jitter = bool((self._shared_metadata.jitter_ts > gs.EPS).any().item())
 
+    @gs.assert_unbuilt
     def build(self):
         """
         Initialize all shared metadata needed to update all noisy sensors.
@@ -751,12 +950,11 @@ class SimpleSensor(Sensor[OptionsT, SharedSensorContextT, SharedSensorMetadataT,
         super().build()
         to_tuple = partial(_to_tuple, length_per_value=self._cache_size)
 
-        batch_size = self._manager._sim._B
+        batch_size = self._manager.n_envs_
 
-        # Jitter must not exceed the simulation step so a single jittered read can only shift by at most one extra ring
-        # slot. The per-class return-space ring is sized at build to accommodate `max_delay + 1` slots; a larger jitter
-        # would wrap modulo the ring depth and silently return wrong-frame data. An EPS slack lets `jitter == dt` pass
-        # cleanly despite float quantization.
+        # Jitter must not exceed the step, so a read shifts by at most one extra ring slot - the margin the return-space
+        # ring is sized for (see `cls_delay_depth` in sensor_manager.py). An EPS slack lets `jitter == dt` pass cleanly
+        # despite float quantization.
         jitter_np = np.asarray(self._options.jitter, dtype=gs.np_float)
         if np.any(jitter_np >= self._dt + gs.EPS):
             gs.raise_exception(
